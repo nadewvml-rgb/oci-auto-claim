@@ -13,7 +13,9 @@ import oci
 TARGET_SHAPE = "VM.Standard.A1.Flex"
 EXPECTED_REGION = "us-ashburn-1"   # US East (Ashburn)
 INSTANCE_DISPLAY_NAME = "ashburn-ampere-a1-vps"
-BOOT_VOLUME_GB = 48  # OCI minimum = 47GB
+BOOT_VOLUME_GB = 50  # මේ Ubuntu 24.04 ARM image එකට OCI minimum = 50GB (48 reject වෙනවා)
+MAX_AUTO_BOOT_GB = 50  # කිසිම විටෙක 50GB ට වඩා නොගන්නවා (Free storage ඉතිරිය ~50GB පමණයි)
+FREE_STORAGE_TOTAL_GB = 200  # Always Free: boot + block volumes මුළු ප්‍රමාණය
 
 # --- Tier on/off switches (False කළොත් ඒ step එක skip වෙනවා) ---------
 TRY_TIER_1_32GB_8OCPU = True   # 32GB RAM / 8 OCPU  (Trial credits)
@@ -289,6 +291,24 @@ def find_ubuntu_2404_arm_image(compute_client, compartment_id: str):
     return images[0]
 
 
+def used_storage_gb(blockstorage_client, ads: list, compartment_id: str):
+    """දැනට ඇති boot + block volumes වල මුළු GB (TERMINATED නොවන ඒවා). කියවීමට පමණයි."""
+    inactive = ("TERMINATED", "TERMINATING")
+    total = 0
+    for ad in ads:
+        bvs = oci.pagination.list_call_get_all_results(
+            blockstorage_client.list_boot_volumes,
+            availability_domain=ad.name,
+            compartment_id=compartment_id,
+        ).data
+        total += sum(int(bv.size_in_gbs or 0) for bv in bvs if bv.lifecycle_state not in inactive)
+    vols = oci.pagination.list_call_get_all_results(
+        blockstorage_client.list_volumes, compartment_id=compartment_id
+    ).data
+    total += sum(int(v.size_in_gbs or 0) for v in vols if v.lifecycle_state not in inactive)
+    return total
+
+
 def get_active_target_instances(compute_client, compartment_id: str) -> list:
     instances = compute_client.list_instances(compartment_id=compartment_id).data
     return [
@@ -298,7 +318,7 @@ def get_active_target_instances(compute_client, compartment_id: str) -> list:
     ]
 
 
-def try_launch(compute_client, tier, ad, compartment_id, subnet, image, ssh_public_key):
+def try_launch(compute_client, tier, ad, compartment_id, subnet, image, ssh_public_key, boot_gb):
     """එක launch උත්සාහයක්. (status, detail) ආපසු දෙයි.
     status: success | capacity | ratelimit | limit | invalid | transient | fatal
     """
@@ -314,7 +334,7 @@ def try_launch(compute_client, tier, ad, compartment_id, subnet, image, ssh_publ
         source_details=oci.core.models.InstanceSourceViaImageDetails(
             source_type="image",
             image_id=image.id,
-            boot_volume_size_in_gbs=BOOT_VOLUME_GB,
+            boot_volume_size_in_gbs=boot_gb,
         ),
         create_vnic_details=oci.core.models.CreateVnicDetails(
             subnet_id=subnet.id,
@@ -337,7 +357,7 @@ def try_launch(compute_client, tier, ad, compartment_id, subnet, image, ssh_publ
         if e.status in (401, 403, 404):
             return "fatal", f"HTTP {e.status} ({e.code}): {redact_sensitive(msg)[:160]}"
         if e.status == 400:
-            return "invalid", f"({e.code}) {redact_sensitive(msg)[:160]}"
+            return "invalid", f"({e.code}) {redact_sensitive(msg)[:300]}"
         return "transient", f"HTTP {e.status} ({e.code}): {redact_sensitive(msg)[:160]}"
     except Exception as e:  # network timeouts etc.
         return "transient", f"{type(e).__name__}: {redact_sensitive(str(e))[:160]}"
@@ -405,6 +425,7 @@ def main():
         client_kwargs = {"timeout": (5, 30), "retry_strategy": oci.retry.NoneRetryStrategy()}
         compute_client = oci.core.ComputeClient(config, **client_kwargs)
         network_client = oci.core.VirtualNetworkClient(config, **client_kwargs)
+        blockstorage_client = oci.core.BlockstorageClient(config, **client_kwargs)
         identity_client = oci.identity.IdentityClient(config, **client_kwargs)
 
         cutoff_passed = SKIP_TRIAL_TIERS_AFTER_CUTOFF and now_sl() >= TRIAL_CUTOFF
@@ -457,6 +478,27 @@ def main():
         if not ordered_ads(ads):
             raise RuntimeError("TRY_AD1/2/3 flags අනුව try කළ හැකි AD එකක් නැත.")
 
+        # Free storage guard: දැනට පාවිච්චි කරන GB + අලුත් boot volume > 200GB නම් කිසිවක් try නොකරයි
+        try:
+            used_gb = used_storage_gb(blockstorage_client, ads, compartment_id)
+        except oci.exceptions.ServiceError as e:
+            used_gb = None
+            print(f"Storage check skipped (HTTP {e.status}).")
+        if used_gb is not None:
+            free_left = FREE_STORAGE_TOTAL_GB - used_gb
+            summary.append(
+                f"- **Storage:** used `{used_gb} GB` of `{FREE_STORAGE_TOTAL_GB} GB` free -> `{free_left} GB` left "
+                f"(new boot volume `{BOOT_VOLUME_GB} GB`)"
+            )
+            if BOOT_VOLUME_GB > free_left:
+                summary.append("")
+                summary.append(
+                    f"> Free storage ඉතිරිය `{free_left} GB` පමණයි, නමුත් `{BOOT_VOLUME_GB} GB` ඕන. "
+                    "Account එකට අමතර ගාස්තු නොවෙන්න කිසිම Instance එකක් try කළේ නෑ."
+                )
+                write_summary(summary)
+                sys.exit(1)
+
         subnet, subnet_note = ensure_public_subnet(network_client, compartment_id)
         image = find_ubuntu_2404_arm_image(compute_client, compartment_id)
 
@@ -476,6 +518,7 @@ def main():
         rounds = 0
         total_calls = 0
         backoff = RATE_LIMIT_BACKOFF_SECONDS
+        boot_gb = BOOT_VOLUME_GB
         rate_limited = 0
         gentle_stop = False
 
@@ -516,8 +559,18 @@ def main():
                     print(f"[R{rounds}] {tier['label']} in {ad_label} ...")
 
                     status, detail = try_launch(
-                        compute_client, tier, ad, compartment_id, subnet, image, ssh_public_key
+                        compute_client, tier, ad, compartment_id, subnet, image, ssh_public_key, boot_gb
                     )
+
+                    # Boot volume size වැරදි නම්, OCI කියන minimum එකට auto-adjust වී එකවරක් නැවත try
+                    if status == "invalid":
+                        m_size = re.search(r"greater than or equal to (\d+)\s*GB", detail)
+                        if m_size and boot_gb < int(m_size.group(1)) <= MAX_AUTO_BOOT_GB:
+                            boot_gb = int(m_size.group(1))
+                            print(f"  -> Boot volume min = {boot_gb}GB. {boot_gb}GB වලින් නැවත try")
+                            status, detail = try_launch(
+                                compute_client, tier, ad, compartment_id, subnet, image, ssh_public_key, boot_gb
+                            )
 
                     if status == "success":
                         created, created_tier, created_ad = detail, tier, ad_label
@@ -576,6 +629,7 @@ def main():
                 f"`{k}` - {v}" for k, v in dead_tiers.items()
             ))
         summary.append("")
+        summary.append(f"- **Boot volume used:** `{boot_gb} GB`")
         summary.append(
             f"- **Rounds:** `{rounds}` | **Launch calls:** `{total_calls}` | "
             f"**Run Duration:** `{format_duration(run_start)}`"
