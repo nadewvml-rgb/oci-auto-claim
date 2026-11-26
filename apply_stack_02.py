@@ -36,13 +36,13 @@ SL_TZ = timezone(timedelta(hours=5, minutes=30), "SLT")
 TRIAL_CUTOFF = datetime(2026, 11, 29, 0, 0, 0, tzinfo=SL_TZ)  # 29 Nov 00:00 (උදේ)
 
 # --- Speed / timing -------------------------------------------------
-RUN_TIME_BUDGET_SECONDS = 2400  # විනාඩි 40ක් (Workflow timeout 50 min ට වඩා අඩුයි)
+RUN_TIME_BUDGET_SECONDS = 780   # විනාඩි 13ක් (Workflow timeout 15 min ට වඩා අඩුයි)
 # Account එකට හානි නොවෙන්න "ඉවසීමෙන්" (gentle) වේග සැකසුම්:
 CALL_DELAY_SECONDS = 10         # launch call දෙකක් අතර (+ random jitter 0-5s)
 ROUND_DELAY_SECONDS = 60        # Tier/AD වටයක් ඉවර වුණාම විරාමය (+ jitter 0-10s)
 RATE_LIMIT_BACKOFF_SECONDS = 30  # 429 ආවොත් පළමු wait එක (ඊළඟට දෙගුණ, max 300s)
 MAX_429_PER_RUN = 0             # 0 = 429 ආවත් කිසිවිටෙක නතර නොවී ඉවසීමෙන් බලා ඉඳලා ආයේ try
-STAGGER_START_SECONDS = 40      # Runner N පටන් ගන්නේ (N-1)*40s පස්සේ (එකවර calls වළක්වන්න)
+STAGGER_START_SECONDS = 15      # Runner N පටන් ගන්නේ (N-1)*15s පස්සේ (එකවර calls වළක්වන්න)
 CHECK_INTERVAL_SECONDS = 20     # "instance හැදුණාද" බලන අවම පරතරය
 
 # Runner number (workflow matrix එකෙන් එනවා: 1,2,3,4)
