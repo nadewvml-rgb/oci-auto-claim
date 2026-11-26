@@ -36,12 +36,14 @@ SL_TZ = timezone(timedelta(hours=5, minutes=30), "SLT")
 TRIAL_CUTOFF = datetime(2026, 11, 29, 0, 0, 0, tzinfo=SL_TZ)  # 29 Nov 00:00 (උදේ)
 
 # --- Speed / timing -------------------------------------------------
-RUN_TIME_BUDGET_SECONDS = 760   # Workflow timeout (15 min) ඉක්මවන්න කලින් නවතී
+RUN_TIME_BUDGET_SECONDS = 2400  # විනාඩි 40ක් (Workflow timeout 50 min ට වඩා අඩුයි)
 # Account එකට හානි නොවෙන්න "ඉවසීමෙන්" (gentle) වේග සැකසුම්:
-CALL_DELAY_SECONDS = 4          # launch call දෙකක් අතර (+ random jitter 0-2s)
-ROUND_DELAY_SECONDS = 30        # Tier/AD වටයක් ඉවර වුණාම විරාමය (+ jitter 0-10s)
+CALL_DELAY_SECONDS = 10         # launch call දෙකක් අතර (+ random jitter 0-5s)
+ROUND_DELAY_SECONDS = 60        # Tier/AD වටයක් ඉවර වුණාම විරාමය (+ jitter 0-10s)
 RATE_LIMIT_BACKOFF_SECONDS = 30  # 429 ආවොත් පළමු wait එක (ඊළඟට දෙගුණ, max 300s)
-MAX_429_PER_RUN = 5             # මේ ගාණට වඩා 429 ආවොත් මේ run එක ශාන්තව නවතී
+MAX_429_PER_RUN = 0             # 0 = 429 ආවත් කිසිවිටෙක නතර නොවී ඉවසීමෙන් බලා ඉඳලා ආයේ try
+STAGGER_START_SECONDS = 40      # Runner N පටන් ගන්නේ (N-1)*40s පස්සේ (එකවර calls වළක්වන්න)
+CHECK_INTERVAL_SECONDS = 20     # "instance හැදුණාද" බලන අවම පරතරය
 
 # Runner number (workflow matrix එකෙන් එනවා: 1,2,3,4)
 RUNNER_ID = int(os.environ.get("RUNNER_ID", "1") or "1")
@@ -67,6 +69,22 @@ def redact_sensitive(text: str) -> str:
     text = re.sub(r"ocid1\.[a-zA-Z0-9._-]+", "[REDACTED_OCID]", text)
     text = re.sub(r"\b(?:\d{1,3}\.){3}\d{1,3}\b", "[REDACTED_IP]", text)
     return text
+
+
+def patient(fn, *args, **kwargs):
+    """429 ආවොත් jitter සහිත exponential backoff එක්ක බලා ඉඳලා ආයේ try (setup calls සඳහා)."""
+    wait = RATE_LIMIT_BACKOFF_SECONDS
+    for _ in range(8):
+        try:
+            return fn(*args, **kwargs)
+        except oci.exceptions.ServiceError as e:
+            if e.status != 429 and e.code != "TooManyRequests":
+                raise
+            w = random.uniform(wait / 2, wait)
+            print(f"  (setup) 429 -> {w:.0f}s ඉඳිමු")
+            time.sleep(w)
+            wait = min(wait * 2, 300)
+    return fn(*args, **kwargs)
 
 
 def now_sl() -> datetime:
@@ -428,6 +446,11 @@ def main():
         blockstorage_client = oci.core.BlockstorageClient(config, **client_kwargs)
         identity_client = oci.identity.IdentityClient(config, **client_kwargs)
 
+        if RUNNER_ID > 1:
+            stagger = (RUNNER_ID - 1) * STAGGER_START_SECONDS
+            print(f"Runner {RUNNER_ID}: {stagger}s ඉඳලා පටන් ගන්නවා (එකවර API calls වළක්වන්න)")
+            time.sleep(stagger)
+
         cutoff_passed = SKIP_TRIAL_TIERS_AFTER_CUTOFF and now_sl() >= TRIAL_CUTOFF
         plan_tiers = active_tiers(set())
 
@@ -442,7 +465,7 @@ def main():
         ]
 
         # 1. දැනටමත් A1 සර්වර් එකක් හැදිලා තියෙනවදැයි පරීක්ෂා කිරීම
-        existing = get_active_target_instances(compute_client, compartment_id)
+        existing = patient(get_active_target_instances, compute_client, compartment_id)
         if existing:
             summary.append("### Ampere A1 Instance Already Active!")
             summary.append("| Name | Shape | Specs | State | Uptime |")
@@ -472,7 +495,7 @@ def main():
             return
 
         # 2. Availability Domains, Subnet, Ubuntu 24.04 ARM Image
-        ads = identity_client.list_availability_domains(compartment_id=compartment_id).data
+        ads = patient(identity_client.list_availability_domains, compartment_id=compartment_id).data
         if not ads:
             raise RuntimeError("Availability Domains කිසිවක් සොයාගත නොහැකි විය.")
         if not ordered_ads(ads):
@@ -480,7 +503,7 @@ def main():
 
         # Free storage guard: දැනට පාවිච්චි කරන GB + අලුත් boot volume > 200GB නම් කිසිවක් try නොකරයි
         try:
-            used_gb = used_storage_gb(blockstorage_client, ads, compartment_id)
+            used_gb = patient(used_storage_gb, blockstorage_client, ads, compartment_id)
         except oci.exceptions.ServiceError as e:
             used_gb = None
             print(f"Storage check skipped (HTTP {e.status}).")
@@ -499,8 +522,8 @@ def main():
                 write_summary(summary)
                 sys.exit(1)
 
-        subnet, subnet_note = ensure_public_subnet(network_client, compartment_id)
-        image = find_ubuntu_2404_arm_image(compute_client, compartment_id)
+        subnet, subnet_note = patient(ensure_public_subnet, network_client, compartment_id)
+        image = patient(find_ubuntu_2404_arm_image, compute_client, compartment_id)
 
         summary.extend([
             f"- **Network:** {subnet_note}",
@@ -521,6 +544,7 @@ def main():
         boot_gb = BOOT_VOLUME_GB
         rate_limited = 0
         gentle_stop = False
+        last_check = 0.0
 
         def stat(tier, ad_label):
             return stats.setdefault(
@@ -541,13 +565,15 @@ def main():
                     break
 
                 # වෙනත් Runner එකක් දැනටමත් හදා ඇත්නම් නවතින්න
-                try:
-                    if get_active_target_instances(compute_client, compartment_id):
-                        print("Another runner already created an instance. Stopping.")
-                        created = "OTHER_RUNNER"
-                        break
-                except oci.exceptions.ServiceError:
-                    pass
+                if time.monotonic() - last_check >= CHECK_INTERVAL_SECONDS:
+                    last_check = time.monotonic()
+                    try:
+                        if get_active_target_instances(compute_client, compartment_id):
+                            print("Another runner already created an instance. Stopping.")
+                            created = "OTHER_RUNNER"
+                            break
+                    except oci.exceptions.ServiceError:
+                        pass
 
                 for ad_idx, ad in ordered_ads(ads):
                     if gentle_stop or time.monotonic() >= deadline:
@@ -584,8 +610,8 @@ def main():
                         st["other"] += 1
                         rate_limited += 1
                         wait = random.uniform(backoff / 2, backoff)  # equal jitter
-                        print(f"  -> 429 TooManyRequests ({rate_limited}/{MAX_429_PER_RUN}): {wait:.0f}s ඉඳිමු")
-                        if rate_limited >= MAX_429_PER_RUN:
+                        print(f"  -> 429 TooManyRequests (#{rate_limited}): {wait:.0f}s ඉඳිමු")
+                        if MAX_429_PER_RUN and rate_limited >= MAX_429_PER_RUN:
                             gentle_stop = True
                             break
                         time.sleep(min(wait, max(0, deadline - time.monotonic())))
